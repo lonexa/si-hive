@@ -48,8 +48,18 @@ async function getPty() {
 /** Max output to buffer per session when no WebSocket is connected (256KB) */
 const MAX_BUFFER_SIZE = 256 * 1024;
 
-/** How long an orphaned PTY (no WebSocket) stays alive before auto-cleanup (15 minutes) */
-const ORPHAN_TTL_MS = 15 * 60 * 1000;
+/**
+ * How long an orphaned PTY (no WebSocket) must sit IDLE before auto-cleanup.
+ * Default 15 minutes; override with HIVE_PTY_ORPHAN_TTL_MS.
+ *
+ * Idle, not merely detached: a terminal whose process is still producing
+ * output (an agent mid-task, a long test run, a deploy) is never reaped just
+ * because the last browser tab closed or a phone slept. It used to be, which
+ * killed a Claude session mid-deploy three times in one evening.
+ */
+const ORPHAN_TTL_MS = Number(process.env.HIVE_PTY_ORPHAN_TTL_MS) > 0
+  ? Number(process.env.HIVE_PTY_ORPHAN_TTL_MS)
+  : 15 * 60 * 1000;
 
 export interface SessionEnhancements {
   /** Inject iTerm2 inline-image escapes for image paths Claude reads. */
@@ -87,6 +97,8 @@ export interface PtySession {
   exitCode?: number;
   /** Timer for auto-cleanup when no WebSocket is attached */
   orphanTimer: ReturnType<typeof setTimeout> | null;
+  /** When the process last wrote output (ms since epoch). The orphan reaper spares a busy one. */
+  lastOutputAt: number;
   /** Disposable for the onData listener */
   dataDisposable: import('node-pty').IDisposable | null;
   /** Disposable for the onExit listener */
@@ -235,7 +247,14 @@ function startOrphanTimer(session: PtySession): void {
   clearOrphanTimer(session);
   session.orphanTimer = setTimeout(() => {
     if (session.clients.size === 0 && !session.exited) {
-      console.log(`[pty] Orphan timeout reached for ${session.id}, destroying`);
+      // Still working: it wrote output within the TTL. Check again later.
+      const idleFor = Date.now() - session.lastOutputAt;
+      if (idleFor < ORPHAN_TTL_MS) {
+        console.log(`[pty] Orphan ${session.id} is still busy (output ${Math.round(idleFor / 1000)}s ago), keeping it`);
+        startOrphanTimer(session);
+        return;
+      }
+      console.log(`[pty] Orphan timeout reached for ${session.id} (idle ${Math.round(idleFor / 1000)}s), destroying`);
       destroyPty(session.id);
     }
   }, ORPHAN_TTL_MS);
@@ -519,6 +538,7 @@ export async function spawnPty(
     clients: new Set(),
     exited: false,
     orphanTimer: null,
+    lastOutputAt: Date.now(),
     dataDisposable: null,
     exitDisposable: null,
     interceptorDisposable: null,
@@ -529,6 +549,7 @@ export async function spawnPty(
 
   // Set up onData listener — always buffers, and forwards to WebSocket if attached
   session.dataDisposable = ptyProcess.onData((data: string) => {
+    session.lastOutputAt = Date.now();
     appendBuffer(session, data);
     noteActivityBytes(session.id, data.length, { provider: providerId });
     broadcast(session, { type: 'output', data });
@@ -818,6 +839,48 @@ export function destroyPty(id: string): void {
  * Returns true if rename succeeded; false if the source isn't found or
  * the destination already has a session.
  */
+/** The parent of a process, from /proc (Linux), or null where that is not readable. */
+function parentPid(pid: number): number | null {
+  if (isWindows) return null;
+  try {
+    // `pid (comm) state ppid ...` -- comm may contain spaces and parentheses,
+    // so read past the LAST `)`.
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf-8');
+    const ppid = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
+    return Number.isFinite(ppid) && ppid > 0 ? ppid : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The id of the live PTY that owns process `pid`: the PTY's own process, or
+ * one of its descendants (a shell wrapper, `npx`, ...). Undefined when no PTY
+ * of ours is an ancestor of it.
+ *
+ * THIS IS HOW A RESUME FINDS A SESSION THAT IS ALREADY RUNNING IN A TAB. A new
+ * tab's PTY is keyed `new-claude-<ts>` until its session id is discovered, and
+ * discovery used to give up after two minutes -- so a tab whose first prompt
+ * came later stayed under the temp key forever, and opening the session again
+ * spawned a second `claude --resume` against the same conversation while the
+ * first was still working (MicroMajors, 2026-11-02: two processes committing
+ * into one repo). Claude's own registry (`~/.claude/sessions/<pid>.json`)
+ * names the pid holding each session; this maps that pid back to our PTY.
+ */
+export function findPtyIdByPid(pid: number): string | undefined {
+  const owners = new Map<number, string>();
+  for (const [id, session] of activeSessions) {
+    if (!session.exited && typeof session.pty.pid === 'number') owners.set(session.pty.pid, id);
+  }
+  let cur: number | null = pid;
+  for (let depth = 0; cur !== null && depth < 12; depth++) {
+    const id = owners.get(cur);
+    if (id) return id;
+    cur = parentPid(cur);
+  }
+  return undefined;
+}
+
 export function renamePtySession(oldId: string, newId: string): boolean {
   if (oldId === newId) return true;
   const session = activeSessions.get(oldId);

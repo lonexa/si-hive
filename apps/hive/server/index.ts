@@ -32,7 +32,7 @@ import { focusPane } from './actions/terminal.js';
 import { sendInput } from './actions/send-input.js';
 import { deleteTeam } from './actions/cleanup.js';
 import { Notifier } from './notifications/notifier.js';
-import { spawnPty, getPtySession, destroyPty, destroyAllPtys, attachWebSocket, detachWebSocket, writeToPtyBySessionId, renamePtySession, resizePty } from './terminal-pty.js';
+import { spawnPty, getPtySession, destroyPty, destroyAllPtys, attachWebSocket, detachWebSocket, writeToPtyBySessionId, renamePtySession, resizePty, findPtyIdByPid } from './terminal-pty.js';
 import { decodeWindowsProjectDir } from './parsers/process-discovery-windows.js';
 import { isWindows, isWindowsService } from './platform.js';
 import { QueueEngine } from './queue/queue-engine.js';
@@ -50,7 +50,7 @@ import { handleGmailRoutes } from './gmail/routes.js';
 import { registerReplayRoutes } from './sessions/replay-routes.js';
 import { registerDropfileRoute } from './sessions/dropfile.js';
 import { activityWss } from './sessions/activity-stream.js';
-import { getSessionInfo, getLiveSessionHolder } from './sessions/replay-client.js';
+import { getSessionInfo, getLiveSessionHolder, listLiveSessionHolders } from './sessions/replay-client.js';
 import { encodeClaudeProjectDir, decodeClaudeProjectDir } from './claude-paths.js';
 import { registerScreenshotRoutes } from './sessions/screenshot-routes.js';
 import { registerDeleteRoutes } from './sessions/delete-routes.js';
@@ -1936,15 +1936,46 @@ function watchForTerminalSessionFile(termId: string, cwd: string): void {
   } catch { /* dir may not exist yet */ }
 
   let attempts = 0;
+  // The NEW-FILE strategies only run for the first two minutes: after that a
+  // new JSONL in the directory is as likely to be somebody else's session.
   const maxAttempts = 240; // 2 minutes at 500ms
+
+  const discovered = (sid: string, how: string): void => {
+    terminalSessionIdMap.set(termId, sid);
+    saveTerminalSessionMap();
+    console.log(`[ws-term] Discovered Claude session for ${termId} (${how}): ${sid}`);
+    broadcastDiscoveredSessionId(termId, sid);
+    clearInterval(timer);
+    terminalSessionWatchers.delete(termId);
+  };
 
   const timer = setInterval(() => {
     attempts++;
-    if (attempts > maxAttempts || terminalSessionIdMap.has(termId)) {
+    const live = getPtySession(termId);
+    if (terminalSessionIdMap.has(termId) || !live || live.exited) {
       clearInterval(timer);
       terminalSessionWatchers.delete(termId);
       return;
     }
+
+    /*
+      STRATEGY 0, FOR AS LONG AS THE PTY LIVES: Claude's own registry of live
+      processes names the session each pid holds, and `findPtyIdByPid` maps
+      the pid back to this PTY. This watcher used to stop after two minutes,
+      so a tab whose first prompt came later was never linked to its session,
+      and opening that session again started a SECOND `claude --resume`
+      beside the first (MicroMajors, 2026-11-02, twice in one night). Every
+      tick for two minutes, then every five seconds.
+    */
+    if (attempts <= maxAttempts || attempts % 10 === 0) {
+      for (const h of listLiveSessionHolders()) {
+        if (findPtyIdByPid(h.pid) === termId) {
+          discovered(h.sessionId, `pid ${h.pid}`);
+          return;
+        }
+      }
+    }
+    if (attempts > maxAttempts) return;
 
     try {
       if (!fs.existsSync(sessionsDir)) return;
@@ -1954,13 +1985,7 @@ function watchForTerminalSessionFile(termId: string, cwd: string): void {
       if (preExisting) {
         for (const f of files) {
           if (!preExisting.has(f)) {
-            const sid = f.replace('.jsonl', '');
-            terminalSessionIdMap.set(termId, sid);
-            saveTerminalSessionMap();
-            console.log(`[ws-term] Discovered NEW Claude session for ${termId}: ${sid}`);
-            broadcastDiscoveredSessionId(termId, sid);
-            clearInterval(timer);
-            terminalSessionWatchers.delete(termId);
+            discovered(f.replace('.jsonl', ''), 'new file');
             return;
           }
         }
@@ -1977,13 +2002,7 @@ function watchForTerminalSessionFile(termId: string, cwd: string): void {
             } catch { /* skip */ }
           }
           if (best && Date.now() - bestMtime < 60_000) {
-            const sid = best.replace('.jsonl', '');
-            terminalSessionIdMap.set(termId, sid);
-            saveTerminalSessionMap();
-            console.log(`[ws-term] Discovered Claude session for ${termId} (recent): ${sid}`);
-            broadcastDiscoveredSessionId(termId, sid);
-            clearInterval(timer);
-            terminalSessionWatchers.delete(termId);
+            discovered(best.replace('.jsonl', ''), 'recent');
             return;
           }
         }
@@ -2142,6 +2161,51 @@ wssTerm.on('connection', (ws, req: http.IncomingMessage) => {
               // Handled here rather than at each call site so every resume
               // entry point (session detail, grid, deep link) is covered.
               const holder = info.liveHolder ?? getLiveSessionHolder(resumeId);
+              /*
+                NEVER A SECOND INTERACTIVE PROCESS ON ONE SESSION. A live
+                `claude` already holds this conversation: if it runs in one of
+                our own PTYs (typically a tab still keyed `new-claude-<ts>`
+                whose session id was never discovered), hand THIS viewer that
+                PTY instead of spawning a copy; if it runs anywhere else, say
+                so and spawn nothing. Before this a quiet tab looked dead, the
+                user typed into it, and Hive started `claude --resume` beside
+                the original -- two agents committing into one repository,
+                each unaware of the other (MicroMajors, 2026-11-02).
+              */
+              if (holder && holder.kind !== 'bg') {
+                const owner = findPtyIdByPid(holder.pid);
+                if (owner) {
+                  if (owner !== termId) {
+                    if (owner.startsWith('new-') || owner.startsWith('handoff-')) {
+                      terminalSessionIdMap.set(owner, resumeId);
+                      saveTerminalSessionMap();
+                    }
+                    if (!renamePtySession(owner, termId)) {
+                      ws.send(JSON.stringify({
+                        type: 'error',
+                        message: `This session is already running in another Hive terminal (${owner}, pid ${holder.pid}). Open that one instead.`,
+                      }));
+                      break;
+                    }
+                    for (const client of wssTerm.clients) {
+                      const c = client as WebSocket & { _termId?: string };
+                      if (c._termId === owner) c._termId = termId;
+                    }
+                  }
+                  const running = getPtySession(termId)!;
+                  console.log(`[ws-term] ${resumeId} is already running in PTY ${owner} (pid ${holder.pid}) - reattaching instead of spawning a second process`);
+                  attachWebSocket(termId, ws);
+                  ptyReady = !running.exited;
+                  ws.send(JSON.stringify({ type: 'ready', reconnected: true, account: running.accountId ?? 'default' }));
+                  break;
+                }
+                console.log(`[ws-term] ${resumeId} is held by pid ${holder.pid} outside Hive - refusing a second process`);
+                ws.send(JSON.stringify({
+                  type: 'error',
+                  message: `This session is already running in another process (pid ${holder.pid}${holder.name ? `, "${holder.name}"` : ''}) that Hive does not own. Close it first; Hive will not start a second copy of the same conversation.`,
+                }));
+                break;
+              }
               if (holder?.kind === 'bg' && !msg.args.includes('--fork-session')) {
                 console.log(`[ws-term] ${resumeId} is held by a bg agent (pid ${holder.pid}) — adding --fork-session`);
                 msg.args.splice(resumeIdx + 2, 0, '--fork-session');
