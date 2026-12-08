@@ -256,6 +256,61 @@ export function extractTolerantly(
   return result;
 }
 
+/** Runs git in `cwd`; the trimmed stdout, or null if git fails (not a repo, unknown ref, no git). */
+function git(args: string, cwd: string): string | null {
+  try {
+    return execSync(`git ${args}`, { cwd, encoding: 'utf-8', timeout: 15000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Why an update must NOT overwrite this install, or null when it is safe.
+ *
+ * An update copies the update branch's files over the install. When the install
+ * is a git checkout someone develops in, that silently throws away work that
+ * isn't on the update branch yet. It happened: a fix committed locally but not
+ * pushed (7ee86a2, "never run a second claude process on a session") was undone
+ * by the next update, which copied the older branch over it. The duplicate-session
+ * bug it fixed came back for weeks. Installs that are not git checkouts (the
+ * normal installer and zip installs) are never blocked.
+ *
+ * Blocks when the checkout has
+ * - uncommitted changes to tracked files (package.json files are ignored: every
+ *   `npm run build:hive` bumps their version), or
+ * - commits the update branch doesn't have: HEAD is not an ancestor of
+ *   `latestSha` when that commit is known locally, else commits ahead of the
+ *   upstream branch.
+ */
+export function localWorkAtRisk(repoDir: string, latestSha: string | null): string | null {
+  const top = git('rev-parse --show-toplevel', repoDir);
+  if (!top || resolve(top) !== resolve(repoDir)) return null;
+
+  // Staged and unstaged changes to tracked files, by name.
+  const dirty = (git('diff --name-only HEAD', repoDir) ?? '')
+    .split('\n')
+    .map((f) => f.trim())
+    .filter((f) => f && !/(^|\/)package\.json$/.test(f));
+  if (dirty.length) {
+    const list = dirty.slice(0, 5).join(', ') + (dirty.length > 5 ? ` and ${dirty.length - 5} more` : '');
+    return `This install is a git checkout with uncommitted changes (${list}). Updating would overwrite them. Commit and push them to the update branch, then update (or pull with git).`;
+  }
+
+  let ahead = 0;
+  if (latestSha && /^[0-9a-f]{7,40}$/i.test(latestSha) && git(`cat-file -e ${latestSha}^{commit}`, repoDir) !== null) {
+    if (git(`merge-base --is-ancestor HEAD ${latestSha}`, repoDir) === null) {
+      ahead = Number(git(`rev-list --count ${latestSha}..HEAD`, repoDir) ?? '1') || 1;
+    }
+  } else {
+    ahead = Number(git('rev-list --count @{u}..HEAD', repoDir) ?? '0') || 0;
+  }
+  if (ahead > 0) {
+    return `This install is a git checkout with ${ahead} commit${ahead === 1 ? '' : 's'} that the update branch doesn't have. Updating would undo ${ahead === 1 ? 'it' : 'them'}. Push to the update branch first, then update (or pull with git).`;
+  }
+  return null;
+}
+
 export async function applyUpdates(cfg: UpdaterConfig, onProgress?: ProgressCallback): Promise<UpdateResult> {
   const progress = onProgress ?? (() => {});
   log('Applying updates...');
@@ -291,6 +346,23 @@ export async function applyUpdates(cfg: UpdaterConfig, onProgress?: ProgressCall
     const zipPath = join(repoDir, '.update.zip');
     try { unlinkSync(zipPath); } catch { /* ignore */ }
     const latestBefore = await source.getLatestCommit();
+
+    // Never overwrite work that isn't on the update branch (see localWorkAtRisk).
+    const atRisk = localWorkAtRisk(repoDir, latestBefore);
+    if (atRisk) {
+      log(`Update refused: ${atRisk}`);
+      progress('error', atRisk);
+      return {
+        success: false,
+        message: atRisk,
+        previousVersion,
+        newVersion: previousVersion,
+        dependenciesUpdated: false,
+        rebuilt: false,
+        restarting: false,
+      };
+    }
+
     writeFileSync(zipPath, await source.downloadArchive());
 
     // Validate the downloaded zip is not empty/partial (expect at least 100KB for a real repo zip)
