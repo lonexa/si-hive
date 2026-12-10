@@ -1935,6 +1935,16 @@ function watchForTerminalSessionFile(termId: string, cwd: string): void {
     }
   } catch { /* dir may not exist yet */ }
 
+  // The session's transcript, in this cwd's project dir or (cwd encoded
+  // differently) any other one.
+  const transcriptExists = (sid: string): boolean => {
+    if (fs.existsSync(path.join(sessionsDir, `${sid}.jsonl`))) return true;
+    try {
+      const root = path.join(claudeHome, 'projects');
+      return fs.readdirSync(root).some(d => fs.existsSync(path.join(root, d, `${sid}.jsonl`)));
+    } catch { return false; }
+  };
+
   let attempts = 0;
   // The NEW-FILE strategies only run for the first two minutes: after that a
   // new JSONL in the directory is as likely to be somebody else's session.
@@ -1967,10 +1977,18 @@ function watchForTerminalSessionFile(termId: string, cwd: string): void {
       beside the first (MicroMajors, 2026-11-02, twice in one night). Every
       tick for two minutes, then every five seconds.
     */
+    /*
+      ...but only once the session's JSONL exists. Claude registers the pid
+      at startup and writes the transcript at the first prompt; announcing
+      the id earlier switches a brand-new tab to /sessions/<id>, the lookup
+      finds no JSONL, and the page says "Session no longer available"
+      (2026-12-10, every new session after the service restart). The
+      duplicate-process guard at spawn matches by pid, so it doesn't need this.
+    */
     if (attempts <= maxAttempts || attempts % 10 === 0) {
       for (const h of listLiveSessionHolders()) {
         if (findPtyIdByPid(h.pid) === termId) {
-          discovered(h.sessionId, `pid ${h.pid}`);
+          if (transcriptExists(h.sessionId)) discovered(h.sessionId, `pid ${h.pid}`);
           return;
         }
       }
