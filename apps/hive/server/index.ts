@@ -144,6 +144,7 @@ import {
 } from './db.js';
 import type { WsMessage, WsMessageType, SendInputRequest } from './types.js';
 import { hivePath } from '../../../packages/shared/src/server/paths.js';
+import { redactForCopy } from './instruction-redact.js';
 
 // --- Instruction file mapping (provider-agnostic) ---
 const INSTRUCTION_FILES: Record<string, { filename: string; subdir?: string; globalHome: string }> = {
@@ -4132,7 +4133,7 @@ function handleCopyInstructionsToProviders(projectPath: string, sourceProvider: 
       (info.subdir ? fs.existsSync(path.join(projectPath, info.subdir, info.filename)) : false);
     if (!exists) {
       const targetPath = path.join(projectPath, info.filename);
-      fs.writeFileSync(targetPath, content, 'utf-8');
+      fs.writeFileSync(targetPath, redactForCopy(content, INSTRUCTION_FILES[sourceProvider]?.filename ?? sourceProvider).content, 'utf-8');
       created.push(info.filename);
     }
   }
@@ -4207,7 +4208,7 @@ function handleSyncAllInstructions(res: http.ServerResponse): void {
       if (!exists) {
         const targetPath = path.join(projectPath, info.filename);
         try {
-          fs.writeFileSync(targetPath, sourceContent, 'utf-8');
+          fs.writeFileSync(targetPath, redactForCopy(sourceContent, INSTRUCTION_FILES[sourceProvider].filename).content, 'utf-8');
           created.push(info.filename);
           filesCreated++;
         } catch { /* skip projects we can't write to */ }
