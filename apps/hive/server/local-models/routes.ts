@@ -5,7 +5,10 @@
  *   POST   /api/local-models           { label, baseUrl, model, contextTokens?, apiKey? }
  *   PUT    /api/local-models/:id       { label?, baseUrl?, model?, contextTokens?, apiKey? } ('' clears)
  *   DELETE /api/local-models/:id
- *   POST   /api/local-models/probe     { baseUrl, apiKey? } → models (+ context sizes) on the server
+ *   POST   /api/local-models/probe     { baseUrl, apiKey? } → models (+ context sizes) on the server;
+ *                                       on failure also a hint and Tailscale peers to try instead
+ *   POST   /api/local-models/discover  { ports? } → model servers answering on this machine or a
+ *                                       Tailscale peer (GET requests only, short timeouts)
  *   POST   /api/local-models/test      { baseUrl, model, apiKey? } — test before saving
  *   POST   /api/local-models/:id/test  test a saved endpoint
  */
@@ -29,9 +32,18 @@ import {
   type LocalModelEndpoint,
 } from './endpoints.js';
 import { listModels, testMessages } from './probe.js';
+import {
+  DEFAULT_SCAN_PORTS,
+  discoverServers,
+  getTailnetPeers,
+  isLoopbackUrl,
+  peerSuggestions,
+  portOf,
+  thisMachineName,
+} from './discovery.js';
 
 /** Path segments that are actions, so they can never be endpoint ids. */
-const RESERVED_IDS = new Set(['probe', 'test']);
+const RESERVED_IDS = new Set(['probe', 'test', 'discover']);
 
 function parseBody(raw: string): Record<string, unknown> {
   if (!raw) return {};
@@ -108,7 +120,39 @@ export function registerLocalModelRoutes(
       const body = parseBody(raw);
       const baseUrl = str(body.baseUrl);
       if (!baseUrl) return sendJson(res, 400, { error: 'baseUrl is required' });
-      sendJson(res, 200, { baseUrl: normalizeBaseUrl(baseUrl), ...(await listModels(baseUrl, str(body.apiKey))) });
+      const normalized = normalizeBaseUrl(baseUrl);
+      // Peers are only looked up when the probe fails: they feed the hint.
+      let peers: Awaited<ReturnType<typeof getTailnetPeers>> = [];
+      const result = await listModels(baseUrl, str(body.apiKey), async () => {
+        peers = await getTailnetPeers();
+        return { peers, machineName: thisMachineName() };
+      });
+      const suggestions = !result.ok && result.failure !== 'http' && isLoopbackUrl(normalized)
+        ? peerSuggestions(normalized, peers)
+        : undefined;
+      sendJson(res, 200, { baseUrl: normalized, ...result, ...(suggestions?.length ? { suggestions } : {}) });
+    }).catch((err) => sendJson(res, 500, { error: (err as Error).message }));
+    return true;
+  }
+
+  if (req.method === 'POST' && segment === 'discover' && !action) {
+    readBody(req).then(async (raw) => {
+      const body = parseBody(raw);
+      const extra = Array.isArray(body.ports)
+        ? body.ports.filter((p): p is number => Number.isInteger(p) && p > 0 && p < 65536).slice(0, 5)
+        : [];
+      const fromUrl = str(body.baseUrl) ? portOf(normalizeBaseUrl(str(body.baseUrl)!)) : undefined;
+      const peers = await getTailnetPeers();
+      const servers = await discoverServers({
+        peers,
+        ports: [...DEFAULT_SCAN_PORTS, ...extra, ...(fromUrl ? [fromUrl] : [])],
+      });
+      sendJson(res, 200, {
+        machineName: thisMachineName(),
+        tailscale: peers.length > 0,
+        peers: peers.map((p) => ({ name: p.name, os: p.os, ip: p.ip, online: p.online })),
+        servers,
+      });
     }).catch((err) => sendJson(res, 500, { error: (err as Error).message }));
     return true;
   }
