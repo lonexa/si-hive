@@ -212,7 +212,10 @@ describe('workflows storage (sqlite)', () => {
 
     const db = await storage.getSharedDb();
     await db.insertInto('workflow_claims').values({ workflowId: wf.id, scheduledAt: '2020-01-01T00:00:00.000Z', claimedBy: 'old', claimedAt: 'x', status: 'completed' }).execute();
-    await claimDb.pruneOldClaims(wf.id, 30);
+    // Keep everything since the fixed 2026-09-24 slot (a plain 30 stopped
+    // keeping it once that date was 30 days in the past), but not 2020.
+    const keepDays = Math.ceil((Date.now() - Date.parse('2026-09-24T09:00:00Z')) / 86_400_000) + 30;
+    await claimDb.pruneOldClaims(wf.id, keepDays);
     const remaining = await db.selectFrom('workflow_claims').select('claimedBy').where('workflowId', '=', wf.id).execute();
     expect(remaining.map((r) => r.claimedBy).sort()).toEqual(['host-a', 'host-b']);
 
