@@ -25,11 +25,12 @@ export default function SendInput({ paneId, terminalApp }: SendInputProps) {
   const supportsInput = terminalApp === 'tmux' || terminalApp === 'iterm2' ||
     terminalApp === 'windows-terminal' || terminalApp === 'conemu' ||
     terminalApp === 'pwsh' || terminalApp === 'cmd' || terminalApp === 'mintty';
-  if (!supportsInput) return null;
+  // Hooks first: returning before them changes the hook count between renders.
   const [expanded, setExpanded] = useState(false);
   const [inputValue, setInputValue] = useState('');
   const [dialogOpen, setDialogOpen] = useState(false);
   const [sending, setSending] = useState(false);
+  if (!supportsInput) return null;
 
   async function handleConfirmSend() {
     if (!inputValue.trim() || sending) return;

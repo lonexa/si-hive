@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
-import { Cpu, Plus, RefreshCw, Trash2, CheckCircle2, AlertCircle, Search, PlugZap } from 'lucide-react';
+import { Cpu, Plus, RefreshCw, Trash2, CheckCircle2, AlertCircle, Search, PlugZap, Radar, Laptop } from 'lucide-react';
 import { API_BASE } from '@/lib/api-config';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -21,6 +21,39 @@ interface TestResult {
   error?: string;
   latencyMs?: number;
 }
+
+interface ProbeResponse {
+  ok: boolean;
+  baseUrl?: string;
+  models: string[];
+  contexts?: Record<string, number>;
+  error?: string;
+  /** Other machines on the Tailscale network to try instead of a loopback URL. */
+  suggestions?: Array<{ name: string; os: string; online: boolean; baseUrl: string }>;
+}
+
+interface DiscoveredServer {
+  host: string;
+  os?: string;
+  baseUrl: string;
+  port: number;
+  kind: 'lmstudio' | 'ollama' | 'openai-compatible';
+  models: string[];
+  contexts?: Record<string, number>;
+}
+
+interface DiscoverResponse {
+  machineName: string;
+  tailscale: boolean;
+  peers: Array<{ name: string; os: string; ip: string; online: boolean }>;
+  servers: DiscoveredServer[];
+}
+
+const KIND_LABEL: Record<DiscoveredServer['kind'], string> = {
+  lmstudio: 'LM Studio',
+  ollama: 'Ollama',
+  'openai-compatible': 'Model server',
+};
 
 const PRESETS = [
   { name: 'LM Studio', baseUrl: 'http://localhost:1234' },
@@ -78,6 +111,9 @@ export default function LocalModelsSection({
   const [contextTokens, setContextTokens] = useState('');
   // Context sizes the server reported during Detect (LM Studio only).
   const [detectedContexts, setDetectedContexts] = useState<Record<string, number>>({});
+  // Machines to try when a 127.0.0.1 / localhost URL found nothing.
+  const [suggestions, setSuggestions] = useState<ProbeResponse['suggestions']>(undefined);
+  const [discovery, setDiscovery] = useState<DiscoverResponse | null>(null);
 
   function chooseModel(id: string, contexts = detectedContexts) {
     setModel(id);
@@ -108,17 +144,22 @@ export default function LocalModelsSection({
     setBaseUrl(preset.baseUrl);
     setLabel(preset.name);
     setDetected(null);
+    setSuggestions(undefined);
   }
 
-  async function handleDetect() {
+  async function handleDetect(url = baseUrl) {
     setBusy('detect');
     setError(null);
     setNotice(null);
+    setSuggestions(undefined);
     try {
-      const r = await postJson<{ ok: boolean; models: string[]; contexts?: Record<string, number>; error?: string }>(
-        '/api/local-models/probe', { baseUrl, apiKey: apiKey || undefined },
+      const r = await postJson<ProbeResponse>(
+        '/api/local-models/probe', { baseUrl: url, apiKey: apiKey || undefined },
       );
-      if (!r.ok) throw new Error(r.error ?? 'Could not list models');
+      if (!r.ok) {
+        setSuggestions(r.suggestions);
+        throw new Error(r.error ?? 'Could not list models');
+      }
       const contexts = r.contexts ?? {};
       setDetected(r.models);
       setDetectedContexts(contexts);
@@ -133,6 +174,55 @@ export default function LocalModelsSection({
     } finally {
       setBusy(null);
     }
+  }
+
+  function applySuggestion(url: string) {
+    setBaseUrl(url);
+    setDetected(null);
+    void handleDetect(url);
+  }
+
+  async function handleDiscover() {
+    setBusy('discover');
+    setError(null);
+    setNotice(null);
+    setSuggestions(undefined);
+    setDiscovery(null);
+    try {
+      const r = await postJson<DiscoverResponse>('/api/local-models/discover', { baseUrl: baseUrl || undefined });
+      setDiscovery(r);
+      if (r.servers.length === 0) {
+        const online = r.peers.filter((p) => p.online && !/android|ios/i.test(p.os)).map((p) => p.name);
+        const offline = r.peers.filter((p) => !p.online && !/android|ios/i.test(p.os)).map((p) => p.name);
+        setNotice({
+          ok: false,
+          text: `No model server answered on ${r.machineName}`
+            + (online.length ? ` or on ${online.join(', ')}` : '')
+            + (r.tailscale ? '' : ' (Tailscale is not running here, so other machines were not checked)')
+            + '. '
+            + (offline.length ? `Tailscale says ${offline.join(', ')} ${offline.length === 1 ? 'is' : 'are'} offline. ` : '')
+            + 'On the computer with the model: start the server, and in LM Studio turn on "Serve on Local Network" '
+            + '(Developer tab, server settings), or for Ollama set OLLAMA_HOST=0.0.0.0 and restart it. '
+            + 'On Windows, allow it through the firewall for private networks when asked.',
+        });
+      }
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  function applyServer(server: DiscoveredServer, pick?: string) {
+    setBaseUrl(server.baseUrl);
+    setLabel(server.host === 'this machine' ? KIND_LABEL[server.kind] : `${KIND_LABEL[server.kind]} on ${server.host}`);
+    const contexts = server.contexts ?? {};
+    setDetected(server.models);
+    setDetectedContexts(contexts);
+    setSuggestions(undefined);
+    setError(null);
+    if (server.models.length) chooseModel(pick ?? server.models[0], contexts);
+    else setNotice({ ok: false, text: `${server.baseUrl} is running but has no models. Download or load one first.` });
   }
 
   async function handleAdd() {
@@ -215,11 +305,42 @@ export default function LocalModelsSection({
           &quot;Runs on&quot; menu. Needs a server that speaks the Anthropic Messages API:
           LM Studio 0.4.1+, Ollama 0.14+, llama.cpp or vLLM.
         </p>
+        <p className="mt-1 text-sm text-muted-foreground">
+          Addresses are seen from the computer SI Hive runs on: <span className="font-mono">localhost</span> and{' '}
+          <span className="font-mono">127.0.0.1</span> mean that computer, not the one you are browsing from.
+          If the model runs on your own laptop or PC, use &quot;Find model servers&quot; or that machine&apos;s
+          Tailscale address.
+        </p>
       </div>
 
       {error && (
         <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive flex gap-2">
           <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" /> <span>{error}</span>
+        </div>
+      )}
+      {suggestions && suggestions.length > 0 && (
+        <div className="rounded-md border border-border bg-muted/40 p-3 space-y-2">
+          <div className="text-xs text-muted-foreground">
+            Machines on your Tailscale network. Tap one to try it on the same port:
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {suggestions.map((sg) => (
+              <Button
+                key={sg.baseUrl}
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={busy === 'detect'}
+                onClick={() => applySuggestion(sg.baseUrl)}
+                title={sg.online ? undefined : 'Tailscale says this machine is offline right now'}
+              >
+                <Laptop className="h-3.5 w-3.5 mr-1.5" />
+                {sg.name}
+                <span className="ml-1.5 font-mono text-[11px] text-muted-foreground">{sg.baseUrl}</span>
+                {!sg.online && <span className="ml-1.5 text-[11px] text-amber-500">offline</span>}
+              </Button>
+            ))}
+          </div>
         </div>
       )}
       {notice && (
@@ -313,7 +434,7 @@ export default function LocalModelsSection({
               className={`${inputClass} w-64`}
               placeholder="http://localhost:1234"
               value={baseUrl}
-              onChange={(e) => { setBaseUrl(e.target.value); setDetected(null); }}
+              onChange={(e) => { setBaseUrl(e.target.value); setDetected(null); setSuggestions(undefined); }}
             />
           </div>
           <Button
@@ -327,7 +448,58 @@ export default function LocalModelsSection({
               : <Search className="h-3.5 w-3.5 mr-1.5" />}
             Detect models
           </Button>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={busy === 'discover'}
+            onClick={() => void handleDiscover()}
+            title="Look for LM Studio, Ollama and similar servers on this machine and on your Tailscale network"
+          >
+            {busy === 'discover'
+              ? <RefreshCw className="h-3.5 w-3.5 mr-1.5 animate-spin" />
+              : <Radar className="h-3.5 w-3.5 mr-1.5" />}
+            Find model servers
+          </Button>
         </div>
+        {discovery && discovery.servers.length > 0 && (
+          <div className="space-y-2">
+            <div className="text-xs text-muted-foreground">
+              Found {discovery.servers.length} model server{discovery.servers.length === 1 ? '' : 's'}. Tap one to fill in the form:
+            </div>
+            {discovery.servers.map((sv) => (
+              <div key={sv.baseUrl} className="rounded-md border border-border bg-muted/30 p-2 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <span className="text-sm font-medium text-foreground">{KIND_LABEL[sv.kind]}</span>
+                    <span className="text-sm text-muted-foreground"> on {sv.host}</span>
+                    <span className="ml-2 font-mono text-xs text-muted-foreground">{sv.baseUrl}</span>
+                  </div>
+                  <Button type="button" size="sm" variant={baseUrl === sv.baseUrl ? 'secondary' : 'outline'} onClick={() => applyServer(sv)}>
+                    Use
+                  </Button>
+                </div>
+                {sv.models.length > 0 ? (
+                  <div className="flex flex-wrap gap-1">
+                    {sv.models.map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        className={`rounded border px-1.5 py-0.5 font-mono text-[11px] ${
+                          baseUrl === sv.baseUrl && model === m ? 'border-primary text-foreground' : 'border-border text-muted-foreground hover:text-foreground'
+                        }`}
+                        onClick={() => applyServer(sv, m)}
+                      >
+                        {m}{sv.contexts?.[m] ? ` · ${formatTokens(sv.contexts[m])}` : ''}
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="text-xs text-muted-foreground">No models loaded or downloaded yet.</div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
         <div className="flex flex-wrap items-end gap-2">
           <div className="space-y-1">
             <label className="block text-xs text-muted-foreground">Model</label>
