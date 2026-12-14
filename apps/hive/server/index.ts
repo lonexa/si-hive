@@ -32,7 +32,7 @@ import { focusPane } from './actions/terminal.js';
 import { sendInput } from './actions/send-input.js';
 import { deleteTeam } from './actions/cleanup.js';
 import { Notifier } from './notifications/notifier.js';
-import { spawnPty, getPtySession, destroyPty, destroyAllPtys, attachWebSocket, detachWebSocket, writeToPtyBySessionId, renamePtySession, resizePty, findPtyIdByPid } from './terminal-pty.js';
+import { spawnPty, getPtySession, destroyPty, destroyAllPtys, attachWebSocket, detachWebSocket, writeToPtyBySessionId, renamePtySession, resizePty, findPtyIdByPid, writeTerminalInput } from './terminal-pty.js';
 import { decodeWindowsProjectDir } from './parsers/process-discovery-windows.js';
 import { isWindows, isWindowsService } from './platform.js';
 import { QueueEngine } from './queue/queue-engine.js';
@@ -2276,7 +2276,7 @@ wssTerm.on('connection', (ws, req: http.IncomingMessage) => {
           if (ptyReady && msg.data !== undefined) {
             const currentId = (ws as WebSocket & { _termId?: string })._termId ?? termId;
             const session = getPtySession(currentId);
-            if (session && !session.exited) session.pty.write(msg.data);
+            if (session) writeTerminalInput(session, msg.data);
           }
           break;
         }

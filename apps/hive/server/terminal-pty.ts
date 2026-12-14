@@ -33,6 +33,7 @@ import {
   processChunk as processImagePreviewChunk,
   type ImagePreviewState,
 } from './terminal-pty/interceptors/image-preview.js';
+import { createSuspendWatcher, stripSuspendKeys } from './terminal-pty/suspend-guard.js';
 import { noteBytes as noteActivityBytes, forgetSession as forgetActivitySession } from './sessions/activity-stream.js';
 
 // node-pty uses native bindings, import dynamically
@@ -119,6 +120,12 @@ export interface PtySession {
   injectedImagePaths: string[];
   /** Pending second step of a widening resize (see resizePty). */
   resizeTimer?: ReturnType<typeof setTimeout>;
+  /**
+   * The PTY's own process is the Claude Code CLI, with no shell around it, so
+   * nothing in the tab can `fg` it after a Ctrl+Z (see suspend-guard.ts).
+   * Always false on Windows, where the CLI has no job-control suspend.
+   */
+  claudeDirect: boolean;
 }
 
 /** Max images to remember per session for resume-replay. */
@@ -323,6 +330,7 @@ export async function spawnPty(
   // Resolve command to full path on Windows (node-pty doesn't always search PATH).
   // If a provider is specified and already resolved the path, use it directly to avoid
   // the expensive where.exe + filesystem scan (can take 20-30s on Windows).
+  let providerExe: string | undefined;
   if (providerId && !path.isAbsolute(shell)) {
     const provider = getProvider(providerId);
     // Honor the per-provider customPath from config so users can point Hive at a
@@ -338,6 +346,7 @@ export async function spawnPty(
       const providerPath = provider.exePath(customPath);
       if (providerPath && fs.existsSync(providerPath)) {
         shell = providerPath;
+        providerExe = providerPath;
       } else {
         shell = resolveCommand(shell);
       }
@@ -545,11 +554,25 @@ export async function spawnPty(
     enhancements: { ...DEFAULT_ENHANCEMENTS, ...(enhancements ?? {}) },
     imagePreviewState: createImagePreviewState(),
     injectedImagePaths: [],
+    claudeDirect: !isWindows && (
+      (providerId === 'claude' && shell === providerExe) || /^claude$/i.test(path.basename(shell))
+    ),
   };
+
+  // A suspended Claude waits for SIGCONT, which only a shell's `fg` would send.
+  // Send it ourselves. The short delay lets the CLI finish suspending first, so
+  // the signal isn't spent before it starts waiting for it.
+  const watchSuspend = session.claudeDirect
+    ? createSuspendWatcher(() => {
+        console.log(`[pty] Claude suspended itself in ${session.id} (pid ${ptyProcess.pid}) - resuming it`);
+        setTimeout(() => resumeProcess(ptyProcess.pid), 250);
+      })
+    : null;
 
   // Set up onData listener — always buffers, and forwards to WebSocket if attached
   session.dataDisposable = ptyProcess.onData((data: string) => {
     session.lastOutputAt = Date.now();
+    watchSuspend?.(data);
     appendBuffer(session, data);
     noteActivityBytes(session.id, data.length, { provider: providerId });
     broadcast(session, { type: 'output', data });
@@ -957,6 +980,29 @@ export function resizePty(id: string, cols: number, rows: number): void {
       session.pty.resize(cols, rows);
     }
   } catch { /* exited */ }
+}
+
+/**
+ * SIGCONT the PTY's process group (node-pty makes the child a group leader),
+ * falling back to the process alone. Harmless if it is not stopped.
+ */
+function resumeProcess(pid: number): void {
+  try {
+    process.kill(-pid, 'SIGCONT');
+  } catch {
+    try { process.kill(pid, 'SIGCONT'); } catch { /* already exited */ }
+  }
+}
+
+/**
+ * Write what a viewer typed into a PTY. Unlike writeToPty this is keyboard
+ * input, so Ctrl+Z is dropped for a Claude tab: there is no shell in it to
+ * bring the CLI back after a suspend.
+ */
+export function writeTerminalInput(session: PtySession, data: string): void {
+  if (session.exited) return;
+  const input = session.claudeDirect ? stripSuspendKeys(data) : data;
+  if (input) session.pty.write(input);
 }
 
 /**
