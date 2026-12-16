@@ -9,7 +9,7 @@
 import { execSync, spawn } from 'node:child_process';
 import {
   existsSync, readFileSync, writeFileSync, unlinkSync,
-  cpSync, rmSync, readdirSync, statSync, mkdirSync,
+  cpSync, rmSync, readdirSync, statSync, mkdirSync, realpathSync,
 } from 'node:fs';
 import { join, resolve, dirname, sep, delimiter as pathDelimiter } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -81,20 +81,83 @@ export interface UpdaterConfig {
 /** Progress callback for streaming updates to the client */
 export type ProgressCallback = (step: string, detail?: string) => void;
 
-function getLocalVersion(repoDir: string): string {
-  const versionFile = join(repoDir, '.hive-version');
-  if (existsSync(versionFile)) {
-    return readFileSync(versionFile, 'utf-8').trim();
-  }
+/** Runs git in `cwd`; the trimmed stdout, or null if git fails (not a repo, unknown ref, no git). */
+function git(args: string, cwd: string): string | null {
   try {
-    return execSync('git rev-parse HEAD', { cwd: repoDir, encoding: 'utf-8', timeout: 5000 }).trim();
+    return execSync(`git ${args}`, { cwd, encoding: 'utf-8', timeout: 15000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
   } catch {
-    return 'unknown';
+    return null;
   }
 }
 
+function realDir(p: string): string {
+  try { return realpathSync(p); } catch { return resolve(p); }
+}
+
+/** True when `repoDir` is the top of its own git checkout (not merely inside some other repo). */
+function isCheckoutRoot(repoDir: string): boolean {
+  const top = git('rev-parse --show-toplevel', repoDir);
+  return !!top && realDir(top) === realDir(repoDir);
+}
+
 /**
- * The local commit hash for this install (.hive-version or git HEAD). This is the
+ * Tracked files that differ from HEAD, staged or not. package.json files are
+ * ignored: every `npm run build:hive` bumps their version.
+ */
+function dirtyTrackedFiles(repoDir: string): string[] {
+  return (git('diff --name-only HEAD', repoDir) ?? '')
+    .split('\n')
+    .map((f) => f.trim())
+    .filter((f) => f && !/(^|\/)package\.json$/.test(f));
+}
+
+/**
+ * The installed version (a commit sha).
+ *
+ * - Not a git checkout (installer / zip install): `.hive-version`, written by
+ *   the installer and by applyUpdates.
+ * - Git checkout: git HEAD. An install updated with `git pull` instead of the
+ *   in-app updater leaves `.hive-version` at the old commit, and Hive then kept
+ *   offering an update it already had. When the file disagrees with HEAD, HEAD
+ *   wins and the file is rewritten so the two agree again.
+ *   One exception keeps the file: the tracked files differ from HEAD and the
+ *   file's commit is not an ancestor of HEAD. That is what an in-app update
+ *   over an older checkout leaves behind (new files copied in, HEAD unmoved),
+ *   so there the file names what is actually on disk.
+ */
+function getLocalVersion(repoDir: string): string {
+  const versionFile = join(repoDir, '.hive-version');
+  let fileVersion: string | null = null;
+  if (existsSync(versionFile)) {
+    try { fileVersion = readFileSync(versionFile, 'utf-8').trim() || null; } catch { /* unreadable: treat as missing */ }
+  }
+
+  if (isCheckoutRoot(repoDir)) {
+    const head = git('rev-parse HEAD', repoDir);
+    if (head && /^[0-9a-f]{40}$/i.test(head)) {
+      if (!fileVersion || fileVersion === head) return head;
+      const fileIsOlderCommit = /^[0-9a-f]{7,40}$/i.test(fileVersion)
+        && git(`merge-base --is-ancestor ${fileVersion} HEAD`, repoDir) !== null;
+      if (fileIsOlderCommit || dirtyTrackedFiles(repoDir).length === 0) {
+        log(`.hive-version (${fileVersion.slice(0, 8)}) disagrees with git HEAD (${head.slice(0, 8)}); using HEAD and rewriting the file`);
+        try {
+          writeFileSync(versionFile, head, 'utf-8');
+        } catch (err) {
+          log(`Failed to rewrite version file: ${(err as Error).message}`);
+        }
+        return head;
+      }
+      return fileVersion;
+    }
+  }
+
+  if (fileVersion) return fileVersion;
+  // No file and not the root of a checkout: keep the old best-effort fallback.
+  return git('rev-parse HEAD', repoDir) ?? 'unknown';
+}
+
+/**
+ * The local commit hash for this install (git HEAD for a checkout, else .hive-version; see getLocalVersion). This is the
  * reliable identity for staleness checks — unlike the semver in package.json, it
  * is identical across every machine that pulled the same source.
  */
@@ -256,15 +319,6 @@ export function extractTolerantly(
   return result;
 }
 
-/** Runs git in `cwd`; the trimmed stdout, or null if git fails (not a repo, unknown ref, no git). */
-function git(args: string, cwd: string): string | null {
-  try {
-    return execSync(`git ${args}`, { cwd, encoding: 'utf-8', timeout: 15000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-  } catch {
-    return null;
-  }
-}
-
 /**
  * Why an update must NOT overwrite this install, or null when it is safe.
  *
@@ -284,14 +338,10 @@ function git(args: string, cwd: string): string | null {
  *   upstream branch.
  */
 export function localWorkAtRisk(repoDir: string, latestSha: string | null): string | null {
-  const top = git('rev-parse --show-toplevel', repoDir);
-  if (!top || resolve(top) !== resolve(repoDir)) return null;
+  if (!isCheckoutRoot(repoDir)) return null;
 
   // Staged and unstaged changes to tracked files, by name.
-  const dirty = (git('diff --name-only HEAD', repoDir) ?? '')
-    .split('\n')
-    .map((f) => f.trim())
-    .filter((f) => f && !/(^|\/)package\.json$/.test(f));
+  const dirty = dirtyTrackedFiles(repoDir);
   if (dirty.length) {
     const list = dirty.slice(0, 5).join(', ') + (dirty.length > 5 ? ` and ${dirty.length - 5} more` : '');
     return `This install is a git checkout with uncommitted changes (${list}). Updating would overwrite them. Commit and push them to the update branch, then update (or pull with git).`;
