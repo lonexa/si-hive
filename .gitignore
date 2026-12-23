@@ -60,3 +60,7 @@ installer/HiveMac.zip
 
 # Local deny-list for check-generic (org identifiers — never commit)
 scripts/check-generic.local.txt
+
+# SI Hive install state (written by the installer / updater)
+.hive-version
+.hive-update-files.json

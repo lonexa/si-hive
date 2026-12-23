@@ -112,6 +112,94 @@ function dirtyTrackedFiles(repoDir: string): string[] {
 }
 
 /**
+ * Files the last in-app update wrote into a git checkout, with their git blob
+ * ids. An update copies files over the checkout. When it cannot also move HEAD
+ * to the commit it installed (see alignCheckoutHead), those files show up as
+ * uncommitted changes, and the next update refused to run because of
+ * them: on 2026-12-23 an install was blocked by exactly the files the previous
+ * update had copied in. A dirty file whose content still matches what was
+ * recorded here is the updater's own output, not someone's work.
+ */
+const UPDATE_MANIFEST = '.hive-update-files.json';
+
+/** Git blob ids of `files` as they are on disk now. Files that are missing or can't be hashed are left out. */
+function worktreeBlobIds(repoDir: string, files: string[]): Map<string, string> {
+  const ids = new Map<string, string>();
+  const present = files.filter((f) => existsSync(join(repoDir, f)));
+  if (!present.length) return ids;
+  try {
+    const out = execSync('git hash-object --stdin-paths', {
+      cwd: repoDir, input: present.join('\n') + '\n', encoding: 'utf-8', timeout: 30000, stdio: ['pipe', 'pipe', 'ignore'],
+    }).trim().split('\n');
+    if (out.length === present.length) present.forEach((f, i) => ids.set(f, out[i].trim()));
+  } catch { /* git missing or a file unreadable: nothing is vouched for */ }
+  return ids;
+}
+
+function readUpdateManifest(repoDir: string): Map<string, string> {
+  try {
+    const parsed = JSON.parse(readFileSync(join(repoDir, UPDATE_MANIFEST), 'utf-8')) as { files?: Record<string, unknown> };
+    return new Map(Object.entries(parsed.files ?? {}).filter((e): e is [string, string] => typeof e[1] === 'string'));
+  } catch {
+    return new Map();
+  }
+}
+
+/**
+ * Records the tracked files that differ from HEAD right after an update, so that
+ * localWorkAtRisk knows they came from the updater. Removes the record when
+ * nothing differs.
+ */
+function recordUpdatedFiles(repoDir: string, commit: string | null): void {
+  if (!isCheckoutRoot(repoDir)) return;
+  const manifestPath = join(repoDir, UPDATE_MANIFEST);
+  const changed = (git('diff --name-only HEAD', repoDir) ?? '').split('\n').map((f) => f.trim()).filter(Boolean);
+  const files = Object.fromEntries(worktreeBlobIds(repoDir, changed));
+  try {
+    if (Object.keys(files).length) {
+      writeFileSync(manifestPath, JSON.stringify({ commit, files }, null, 2) + '\n', 'utf-8');
+    } else if (existsSync(manifestPath)) {
+      unlinkSync(manifestPath);
+    }
+  } catch (err) {
+    log(`Failed to record updated files: ${(err as Error).message}`);
+  }
+}
+
+/**
+ * After an update has copied `sha`'s files over a git checkout, moves HEAD to
+ * `sha` so that git matches what is on disk. Without this the checkout stayed
+ * at the old commit with the whole update showing as uncommitted changes, which
+ * blocked the next update and `git pull`. Fetches from the branch's remote when
+ * `sha` isn't known locally. It moves HEAD only forward, from an ancestor of
+ * `sha`. `reset --mixed` leaves the working tree as the update wrote it.
+ * Best-effort: returns false when it can't move HEAD (offline, no git
+ * credentials, HEAD moved meanwhile).
+ */
+function alignCheckoutHead(repoDir: string, sha: string | null): boolean {
+  if (!sha || !/^[0-9a-f]{40}$/i.test(sha) || !isCheckoutRoot(repoDir)) return false;
+  const known = () => git(`cat-file -e ${sha}^{commit}`, repoDir) !== null;
+  if (!known()) {
+    const branch = git('symbolic-ref -q --short HEAD', repoDir);
+    const remote = (branch && git(`config branch.${branch}.remote`, repoDir)) || 'origin';
+    try {
+      execSync(`git fetch -q ${remote}`, {
+        cwd: repoDir, timeout: 60000, stdio: ['ignore', 'ignore', 'ignore'],
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      });
+    } catch {
+      log(`Could not fetch ${sha.slice(0, 8)} from ${remote}; git HEAD stays where it was`);
+      return false;
+    }
+    if (!known()) return false;
+  }
+  if (git(`merge-base --is-ancestor HEAD ${sha}`, repoDir) === null) return false;
+  if (git(`reset -q --mixed ${sha}`, repoDir) === null) return false;
+  log(`Moved git HEAD to ${sha.slice(0, 8)} to match the installed files`);
+  return true;
+}
+
+/**
  * The installed version (a commit sha).
  *
  * - Not a git checkout (installer / zip install): `.hive-version`, written by
@@ -332,7 +420,8 @@ export function extractTolerantly(
  *
  * Blocks when the checkout has
  * - uncommitted changes to tracked files (package.json files are ignored: every
- *   `npm run build:hive` bumps their version), or
+ *   `npm run build:hive` bumps their version; so are files the last update
+ *   wrote, while they still match what it wrote), or
  * - commits the update branch doesn't have: HEAD is not an ancestor of
  *   `latestSha` when that commit is known locally, else commits ahead of the
  *   upstream branch.
@@ -340,8 +429,14 @@ export function extractTolerantly(
 export function localWorkAtRisk(repoDir: string, latestSha: string | null): string | null {
   if (!isCheckoutRoot(repoDir)) return null;
 
-  // Staged and unstaged changes to tracked files, by name.
-  const dirty = dirtyTrackedFiles(repoDir);
+  // Staged and unstaged changes to tracked files, by name, minus the files the
+  // last update wrote that nobody has changed since (see UPDATE_MANIFEST).
+  let dirty = dirtyTrackedFiles(repoDir);
+  const installed = readUpdateManifest(repoDir);
+  if (dirty.length && installed.size) {
+    const now = worktreeBlobIds(repoDir, dirty.filter((f) => installed.has(f)));
+    dirty = dirty.filter((f) => !now.has(f) || now.get(f) !== installed.get(f));
+  }
   if (dirty.length) {
     const list = dirty.slice(0, 5).join(', ') + (dirty.length > 5 ? ` and ${dirty.length - 5} more` : '');
     return `This install is a git checkout with uncommitted changes (${list}). Updating would overwrite them. Commit and push them to the update branch, then update (or pull with git).`;
@@ -507,6 +602,7 @@ export async function applyUpdates(cfg: UpdaterConfig, onProgress?: ProgressCall
     // Record the version we just installed
     progress('versioning', 'Recording version...');
     const newVersion = latestBefore ?? 'unknown';
+    alignCheckoutHead(repoDir, latestBefore);
     log(`Writing version file: ${newVersion.slice(0, 8)} → ${versionFile}`);
     try {
       writeFileSync(versionFile, newVersion, 'utf-8');
@@ -549,6 +645,10 @@ export async function applyUpdates(cfg: UpdaterConfig, onProgress?: ProgressCall
     const buildResult = run('npm run build:hive', repoDir);
     log(`Build ${buildResult !== null ? 'succeeded' : 'FAILED'}`);
     const rebuilt = buildResult !== null;
+
+    // After npm install and the build, so their rewrites of package-lock.json
+    // count as the update's output too.
+    recordUpdatedFiles(repoDir, latestBefore);
 
     if (rebuilt) {
       progress('restarting', 'Restarting server...');
